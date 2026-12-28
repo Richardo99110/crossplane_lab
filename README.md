@@ -22,8 +22,8 @@ All commands below are for **Git Bash** on Windows.
 |------|-------|--------|
 | 1 | Tooling, local cluster, and AWS credentials | Done |
 | 2 | Install Crossplane v2 with Helm | Done (v2.5.0) |
-| 3 | Install the AWS S3 provider, credentials Secret, and `ProviderConfig` | Next |
-| 4 | Create a raw managed resource (S3 bucket) | |
+| 3 | Install the AWS S3 provider, credentials Secret, and `ClusterProviderConfig` | Done (provider v2.11.0) |
+| 4 | Create a raw managed resource (S3 bucket) | Next |
 | 5 | Write an XRD (your own API) | |
 | 6 | Write a Composition (function pipeline) | |
 | 7 | Create an XR, plus one legacy XRD with a claim | |
@@ -35,7 +35,7 @@ All commands below are for **Git Bash** on Windows.
 crossplane_lab/
   setup.rc           # shell env vars for the lab (no secrets)
   00-setup/          # kind cluster config + Crossplane install script
-  01-provider/       # provider + ProviderConfig (no secrets!)
+  01-provider/       # provider, Secret script, ClusterProviderConfig (no secrets!)
   02-managed/        # raw managed resources
   03-xrd/
   04-composition/
@@ -269,6 +269,43 @@ A namespace is a real object in the cluster, like a folder that groups other obj
 
 `crossplane-system` is a convention, not a requirement. Crossplane's docs and examples assume it, for example when a `ProviderConfig` refers to the credentials Secret. The `-system` suffix is commonly used for namespaces holding platform components.
 
+A new cluster already has these namespaces:
+
+| Namespace | Purpose |
+|---|---|
+| `default` | Where objects go if no namespace is given |
+| `kube-system` | Kubernetes' own components (API server, etcd, scheduler, DNS) |
+| `kube-public` | Data readable by everyone; rarely used |
+| `kube-node-lease` | Node heartbeat records |
+| `local-path-storage` | kind only: a local disk provisioner |
+
+Namespaces for your own software are created when needed, like `crossplane-system` here.
+
+**How objects relate to namespaces:**
+
+- An object **exists in** a namespace. Membership is the `metadata.namespace` field of the object. The namespace isn't inside the pod, and it isn't a physical location: pods from different namespaces run side by side on the same node.
+- An object's namespace is set when it's created and can't be changed.
+- Names only need to be unique within a namespace.
+- Namespaces scope permissions and quotas. For example, a pod normally reads only Secrets in its own namespace.
+- Deleting a namespace deletes everything in it.
+- Some objects are cluster-scoped and belong to no namespace: nodes, namespaces themselves, XRDs, Compositions, and `ClusterProviderConfig`. List each group with `kubectl api-resources --namespaced=true` or `--namespaced=false`.
+
+**Namespaces vs labels:** labels are the actual tagging feature. An object can have any number of labels, and they can change at any time, but they don't scope access or deletion. Labels work like AWS tags. Namespaces are closer to separate environments with their own rules.
+
+**Creating the namespace separately (optional):** instead of `--create-namespace`, you can define the namespace in YAML and apply it before the Helm install. `kubectl apply` is safe to re-run, while `kubectl create namespace` fails with `AlreadyExists`.
+
+```yaml
+# 00-setup/namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: crossplane-system
+```
+
+```bash
+kubectl apply -f 00-setup/namespace.yaml --context kind-crossplane-lab
+```
+
 ### 2.4 How the install reaches the cluster
 
 The install command never names a node. Here's how it ends up running there anyway:
@@ -352,3 +389,190 @@ helm history crossplane -n crossplane-system
 ```
 
 `kubectl get pods -A` also shows kind's own control-plane pods in `kube-system`: the API server, etcd, the scheduler, and so on.
+
+---
+
+## Step 3: AWS S3 provider, credentials Secret, and ClusterProviderConfig
+
+Step 3 connects Crossplane to AWS. Each object answers one question:
+
+| Object | Question it answers | File |
+|---|---|---|
+| `Provider` | Which cloud APIs can Crossplane talk to? | [`01-provider/provider.yaml`](01-provider/provider.yaml) |
+| `Secret` | What are the AWS keys? | [`01-provider/create-secret.sh`](01-provider/create-secret.sh) |
+| `ClusterProviderConfig` | Which Secret should the provider log in with? | [`01-provider/cluster-provider-config.yaml`](01-provider/cluster-provider-config.yaml) |
+
+### 3.1 Install the S3 provider
+
+```yaml
+apiVersion: pkg.crossplane.io/v1
+kind: Provider
+metadata:
+  name: crossplane-contrib-provider-aws-s3
+spec:
+  package: xpkg.crossplane.io/crossplane-contrib/provider-aws-s3:v2.11.0
+```
+
+```bash
+kubectl apply -f 01-provider/provider.yaml --context kind-crossplane-lab
+kubectl get providers --context kind-crossplane-lab -w   # Ctrl+C when INSTALLED and HEALTHY are True
+```
+
+- `Provider` is a type that Crossplane core added in step 2.
+- `spec.package` is a container image in Crossplane's package registry. Crossplane downloads it and runs it as a pod in `crossplane-system`. The version is pinned. Releases are listed on the [provider-upjet-aws releases page](https://github.com/crossplane-contrib/provider-upjet-aws/releases).
+- `metadata.name` is only the object's name in the cluster. `spec.package` decides what gets installed. `crossplane-contrib` is the GitHub organization of community-maintained Crossplane extensions.
+
+Expected result: two providers.
+
+| Provider | Role |
+|---|---|
+| `crossplane-contrib-provider-aws-s3` | The one requested. Adds the S3 types |
+| `crossplane-contrib-provider-family-aws` | Installed automatically as a dependency. Handles AWS authentication for every AWS provider |
+
+Provider pods don't appear in `helm list`, because Crossplane installed them, not Helm.
+
+#### Provider families
+
+The AWS provider is split into one provider per AWS service (`provider-aws-s3`, `provider-aws-ec2`, `provider-aws-iam`, ...), all sharing `provider-family-aws`. Each resource type is a CRD the API server must track, and AWS has close to 1,000 of them. Installing only the services you use keeps the cluster light.
+
+`provider-aws-s3` covers the whole S3 service, not just buckets:
+
+```bash
+kubectl api-resources --context kind-crossplane-lab | grep s3.aws.m.upbound.io
+```
+
+The output includes `Bucket`, `BucketPolicy`, `BucketVersioning`, `BucketLifecycleConfiguration`, `BucketPublicAccessBlock`, `Object`, and more.
+
+Each type exists in two variants:
+
+- `s3.aws.m.upbound.io`: namespaced (`m`), the Crossplane v2 style. **This lab uses these.**
+- `s3.aws.upbound.io`: cluster-scoped legacy style.
+
+### 3.2 Create the credentials Secret
+
+[`01-provider/create-secret.sh`](01-provider/create-secret.sh) pulls only the `crossplane-lab` profile's keys from `~/.aws/credentials` and stores them in a Secret under the `[default]` header the provider expects. Nothing is written to disk:
+
+```bash
+kubectl create secret generic aws-secret \
+  --context kind-crossplane-lab \
+  -n crossplane-system \
+  --from-literal=creds="$(printf '[default]\naws_access_key_id = %s\naws_secret_access_key = %s\n' \
+    "$(aws configure get aws_access_key_id --profile crossplane-lab)" \
+    "$(aws configure get aws_secret_access_key --profile crossplane-lab)")"
+```
+
+How it works:
+
+- `generic` is the ordinary Secret type for arbitrary key/value data.
+- `--from-literal=creds=VALUE` adds one key, `creds`, with the value given on the command line. The ClusterProviderConfig refers to this key by name.
+- `"$(...)"` is **command substitution**. Bash runs the inner command, captures its output, and puts that text in place before kubectl runs. The nesting runs inside out:
+  1. `aws configure get ... --profile crossplane-lab` prints each key from the profile.
+  2. `printf` inserts both keys into an INI template with a `[default]` header.
+  3. The outer `$( )` captures the INI text as the value of `creds`.
+- The Crossplane docs use `--from-file=creds=./aws-credentials.ini` instead. The result is the same, but our method never writes keys to a file.
+
+Check the Secret without revealing the keys:
+
+```bash
+kubectl describe secret aws-secret -n crossplane-system --context kind-crossplane-lab   # shows key name and size only
+kubectl get secret aws-secret -n crossplane-system --context kind-crossplane-lab \
+  -o jsonpath='{.data.creds}' | base64 -d | head -n 1                                  # should print [default]
+```
+
+Notes:
+
+- Secret values are base64-encoded, not encrypted. Anyone who can read the Secret can decode it.
+- While the command runs, the keys briefly appear in kubectl's command-line arguments, visible to other processes on the machine. That's acceptable for a personal lab. Shared or production setups use a secret manager or IAM roles.
+
+**Planned improvement to the script:** the current version has two weaknesses.
+
+1. If the profile is missing, it silently creates a Secret with blank keys. Bash's `set -e` doesn't catch failures inside a command substitution used as an argument.
+2. Re-running fails with `AlreadyExists`, for example when rotating keys.
+
+The fix is to read the keys into variables, check that they aren't empty, and pipe `kubectl create ... --dry-run=client -o yaml` into `kubectl apply -f -`, which creates or updates the Secret.
+
+### 3.3 Configure the provider
+
+```yaml
+apiVersion: aws.m.upbound.io/v1beta1
+kind: ClusterProviderConfig
+metadata:
+  name: lab-account
+spec:
+  credentials:
+    source: Secret
+    secretRef:
+      namespace: crossplane-system
+      name: aws-secret
+      key: creds
+```
+
+```bash
+kubectl apply -f 01-provider/cluster-provider-config.yaml --context kind-crossplane-lab
+kubectl get clusterproviderconfigs.aws.m.upbound.io --context kind-crossplane-lab
+kubectl describe clusterproviderconfig.aws.m.upbound.io lab-account --context kind-crossplane-lab
+```
+
+`kubectl get providers` doesn't change after this. A `ClusterProviderConfig` is **settings for a provider**, not a provider. It installs or runs nothing.
+
+#### What the config does
+
+- **It points to the Secret, and it doesn't create it.** You create the Secret in 3.2. The config is a signpost to its namespace, name, and key.
+- **Providers find it by API group.** `aws.m.upbound.io` belongs to the AWS family provider, so every AWS family provider (S3, EC2, IAM, ...) in this cluster shares it. Providers for other clouds have their own config types. The `Provider` object itself never refers to a config.
+- **Resources choose it.** Each managed resource names its config in `spec.providerConfigRef`. If omitted, the resource uses the config named `default`.
+- **`ClusterProviderConfig` vs `ProviderConfig`:** a `ClusterProviderConfig` applies to resources in any namespace. A namespaced `ProviderConfig` applies only to resources in its own namespace, which is useful when teams use different AWS accounts.
+- The legacy cluster-scoped resources (`*.aws.upbound.io`) use a separate config type, `ProviderConfig.aws.upbound.io`. This lab doesn't use it.
+
+What happens on every **reconcile**, each time the provider checks a resource:
+
+1. The S3 provider sees a `Bucket` and reads its `providerConfigRef`.
+2. It reads that `ClusterProviderConfig` and finds the `secretRef`.
+3. It reads the `creds` key from `aws-secret`.
+4. It calls the AWS API with those keys and creates or corrects the bucket.
+5. It repeats this check, so changes made directly in AWS get corrected.
+
+Because the Secret is read on every reconcile, rotating the IAM key only requires re-running `create-secret.sh`. No restart is needed.
+
+```
+Provider (provider.yaml)               no reference to any config
+ClusterProviderConfig "lab-account"    → points to Secret aws-secret
+Bucket (step 4)                        → points to lab-account via providerConfigRef
+```
+
+#### This lab's config is named `lab-account`, not `default`
+
+Any valid name works, but `default` is what resources fall back to when they don't set `providerConfigRef`. With no `default` config, **every managed resource in this lab must include**:
+
+```yaml
+spec:
+  providerConfigRef:
+    kind: ClusterProviderConfig
+    name: lab-account
+```
+
+A resource without it looks for `default`, finds nothing, and reports an error instead of creating anything in AWS. The same applies to resources inside Compositions (step 6).
+
+Several configs can exist side by side, each pointing to the same or a different Secret, such as one per AWS account. Keep the account where a mistake would do the least harm as `default`.
+
+**Renaming a config:** Kubernetes objects can't be renamed. To rename, you create the new one and delete the old one:
+
+1. Change `metadata.name` in the YAML and apply it. This creates a new config alongside the old one.
+2. Update every resource's `providerConfigRef` to the new name.
+3. Check that no usage records still point to the old config.
+4. Delete the old config: `kubectl delete clusterproviderconfig.aws.m.upbound.io default --context kind-crossplane-lab`.
+
+Deleting a config that resources still use leaves them without credentials. Crossplane stops managing them, but the real resources in AWS stay.
+
+#### Usage records
+
+When a resource uses a config, the provider records it in a namespaced `ProviderConfigUsage`, stored in the resource's namespace:
+
+```bash
+kubectl get providerconfigusages.aws.m.upbound.io -A --context kind-crossplane-lab
+```
+
+The list is empty until step 4 creates a bucket.
+
+### 3.4 What step 3 can't prove
+
+A healthy provider and an accepted config don't prove the credentials work. The provider only uses them when a managed resource needs AWS. Step 4 is the real test.
