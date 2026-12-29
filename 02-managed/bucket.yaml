@@ -1,15 +1,13 @@
-apiVersion: s3.aws.m.upbound.io/v1beta1
+apiVersion: s3.aws.upbound.io/v1beta2
 kind: Bucket
 metadata:
   name: richard-crossplane-lab-xy-109653355
-  namespace: default
 spec:
   providerConfigRef:
-    kind: ClusterProviderConfig
     name: lab-account
   forProvider:
     region: us-east-1
     tags:
       project: crossplane-lab
       step: "4"
-      owner: "richarod99110@naver.com"
+      owner: "richardtan@naver.com"

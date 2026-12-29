@@ -7,7 +7,7 @@ REPO_URL="https://charts.crossplane.io/stable"
 CHART_NAME="crossplane"
 RELEASE_NAME="crossplane"
 NAMESPACE="crossplane-system"
-CROSSPLANE_VER="2.5.0"
+CROSSPLANE_VER="1.20.0"
 
 helm repo add "${REPO_ALIAS}" "${REPO_URL}"
 helm repo update
