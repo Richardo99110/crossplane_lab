@@ -48,10 +48,10 @@ Claim (namespaced)  →  XR (cluster-scoped)  →  MRs (cluster-scoped)  →  AW
 | 2 | Install Crossplane 1.20.0 with Helm | Done |
 | 3 | Install the AWS S3 provider, credentials Secret, and `ProviderConfig` | Done (provider v2.11.0) |
 | 4 | Create a managed resource (S3 bucket) | Done |
-| 5 | Write an XRD with a claim type | Next |
-| 6 | Write a Composition (Pipeline mode, plus a look at legacy Resources mode) | |
-| 7 | Create a claim and inspect its XR and MRs | |
-| 8 | Compose multiple resources, then clean up | |
+| 5 | Write an XRD with a claim type | Done |
+| 6 | Write a Composition (Pipeline mode, plus a look at legacy Resources mode) | Done (function-patch-and-transform v0.11.4) |
+| 7 | Create a claim and inspect its XR and MRs | Done |
+| 8 | Compose multiple resources, then clean up | Next |
 
 ## Repository layout
 
@@ -67,9 +67,14 @@ crossplane_lab/
     provider-config.yaml        # tells the provider which Secret to use
   02-managed/
     bucket.yaml                 # a raw S3 bucket managed resource
-  03-xrd/                       # step 5
-  04-composition/               # step 6
-  05-claims/                    # step 7
+  03-xrd/
+    xbucket-xrd.yaml            # XBucket XR type + BucketClaim claim type
+    test-claim.yaml             # claim used to test validation (dry run)
+  04-composition/
+    function.yaml               # function-patch-and-transform
+    xbucket-composition.yaml    # XBucket → S3 Bucket template
+  05-claims/
+    team-a-bucket.yaml          # an app team's BucketClaim
 ```
 
 ---
@@ -523,7 +528,7 @@ A **manifest** is any YAML file describing Kubernetes objects:
 | `bucket.yaml` | `Bucket` (MR) | One real S3 bucket | 4 |
 | XRD | `CompositeResourceDefinition` | Defines your own API and its claim type | 5 |
 | Composition | `Composition` | A template of MRs for that API | 6 |
-| Claim | Your claim type, e.g. `Bucket` in `lab.example.org` | A user's request, from a namespace | 7 |
+| Claim | Your claim type, `BucketClaim` | A user's request, from a namespace | 7 |
 
 `bucket.yaml` uses the provider's API directly. In step 6, its contents move into a Composition.
 
@@ -680,3 +685,458 @@ kubectl describe buckets.s3.aws.upbound.io <your-bucket-name> --context kind-cro
 | `InvalidAccessKeyId` / `SignatureDoesNotMatch` | Wrong or blank keys in the Secret |
 | `AccessDenied` | The IAM user lacks S3 permissions |
 | `cannot get referenced ProviderConfig` | `providerConfigRef.name` is missing or misspelled |
+
+---
+
+## Step 5: Write an XRD with a claim type
+
+An **XRD (CompositeResourceDefinition)** defines a smaller API of your own, with only the fields users should set, plus validation and defaults. It creates nothing in AWS. It only teaches Kubernetes new types.
+
+**CRD** stands for **CustomResourceDefinition**, the built-in Kubernetes way to add an object type. Providers install CRDs (such as `Bucket`). An XRD sits one level above: Crossplane generates CRDs from it and starts watching them.
+
+In v1, one XRD defines **two** types:
+
+| Type | Scope | Who uses it |
+|---|---|---|
+| **XR** (composite resource), `XBucket` | Cluster | Crossplane and platform admins. It owns the MRs |
+| **Claim**, `BucketClaim` | Namespace | App teams, to request an XR from their own namespace |
+
+App teams usually may create claims in their namespace but not touch cluster-scoped objects, so claims give them a safe entry point.
+
+### 5.1 The API
+
+| Field | Type | Rules |
+|---|---|---|
+| `region` | string | `us-east-1` or `us-east-2`; defaults to `us-east-1` |
+| `environment` | string | `dev` or `test`; **required**, no default |
+
+The bucket name, tags, and `providerConfigRef` are left out on purpose. The Composition sets them, so users can't get them wrong.
+
+### 5.2 The XRD
+
+[`03-xrd/xbucket-xrd.yaml`](03-xrd/xbucket-xrd.yaml):
+
+```yaml
+apiVersion: apiextensions.crossplane.io/v1
+kind: CompositeResourceDefinition
+metadata:
+  name: xbuckets.lab.example.org
+spec:
+  group: lab.example.org
+  names:
+    kind: XBucket
+    plural: xbuckets
+  claimNames:
+    kind: BucketClaim
+    plural: bucketclaims
+  versions:
+    - name: v1alpha1
+      served: true
+      referenceable: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - environment
+              properties:
+                region:
+                  type: string
+                  description: AWS region for the bucket.
+                  enum:
+                    - us-east-1
+                    - us-east-2
+                  default: us-east-1
+                environment:
+                  type: string
+                  description: Environment of the bucket, allow dev or test
+                  enum:
+                    - dev
+                    - test
+```
+
+- **`apiVersion: apiextensions.crossplane.io/v1`**: the v1 XRD format. There's no `scope` field, because v1 XRs are always cluster-scoped.
+- **`metadata.name`** must be exactly `<plural>.<group>`.
+- **`group`**: your API group, used in `apiVersion: lab.example.org/v1alpha1`. `example.org` is reserved for examples.
+- **`names`**: the XR type. Crossplane recommends starting the kind with `X`.
+- **`claimNames`**: the claim type. Without it, the XRD offers no claims. The convention is the XR name without the `X` (`Bucket`), but `BucketClaim` avoids confusion with the S3 provider's `Bucket`.
+- **`versions`**: `served: true` lets users create objects with this version. `referenceable: true` marks the version Compositions use, and only one version can have it.
+- **`schema.openAPIV3Schema`**: the fields and rules. The claim and the XR share this schema.
+  - `enum` limits the allowed values. `default` fills in a missing value.
+  - **`required` belongs to the object containing the fields**, so it sits inside `spec`, next to `spec`'s `properties`. Anything placed under `properties` is read as a field definition, so a `required` list there is treated as a field named `required`.
+
+`group`, `names`, and `claimNames` can't be changed after creation. Changing them requires deleting and recreating the XRD. Schema fields can change, though a Crossplane restart may be needed for them to take effect:
+
+```bash
+kubectl rollout restart deployment crossplane -n crossplane-system --context kind-crossplane-lab
+```
+
+### 5.3 Apply and inspect
+
+```bash
+kubectl apply -f 03-xrd/xbucket-xrd.yaml --context kind-crossplane-lab
+kubectl get xrd --context kind-crossplane-lab
+```
+
+| Column | Meaning |
+|---|---|
+| `ESTABLISHED` | The CRD for the XR type (`XBucket`) exists |
+| `OFFERED` | The CRD for the claim type (`BucketClaim`) exists |
+
+```bash
+kubectl api-resources --context kind-crossplane-lab | grep lab.example.org   # xbuckets: not namespaced; bucketclaims: namespaced
+kubectl explain bucketclaims.spec --context kind-crossplane-lab              # environment shows -required-
+```
+
+Crossplane adds its own fields to both types. In v1 they sit directly under `spec`. In v2, they moved under `spec.crossplane`.
+
+| Field | On | Purpose |
+|---|---|---|
+| `compositionRef` / `compositionSelector` | Both | Which Composition to use |
+| `resourceRef` | Claim | Points to the XR the claim created |
+| `claimRef` | XR | Points back to the claim |
+| `resourceRefs` | XR | Lists the MRs the XR created |
+
+### 5.4 Test the validation
+
+[`03-xrd/test-claim.yaml`](03-xrd/test-claim.yaml) is a claim for testing. Claims need a namespace, and their `apiVersion` is your group plus version.
+
+```bash
+kubectl apply -f 03-xrd/test-claim.yaml --dry-run=server --context kind-crossplane-lab
+```
+
+With `region: eu-west-1` and no `environment`, the dry run fails twice: the region isn't in the `enum`, and the required field is missing. The API server rejects the claim before Crossplane sees it.
+
+**Use `--dry-run=server` for this file.** Applying it for real creates a real claim, XR, and S3 bucket once the Composition exists.
+
+---
+
+## Step 6: Write a Composition
+
+The XRD defines what users can ask for. A **Composition** defines what gets created: a template of managed resources, plus rules for copying values from the XR into them.
+
+### 6.1 Pipeline mode and functions
+
+In Pipeline mode, the Composition lists **functions** to run in order. Each function is a small program, installed like a provider, that receives the XR and returns the resources to create.
+
+```
+XR (XBucket)  →  Composition pipeline  →  function-patch-and-transform  →  Bucket MR
+```
+
+**function-patch-and-transform** builds resources from a template and copies fields into them. It reproduces the older built-in style.
+
+### 6.2 Install the function
+
+[`04-composition/function.yaml`](04-composition/function.yaml):
+
+```yaml
+apiVersion: pkg.crossplane.io/v1
+kind: Function
+metadata:
+  name: crossplane-contrib-function-patch-and-transform
+spec:
+  package: xpkg.crossplane.io/crossplane-contrib/function-patch-and-transform:v0.11.4
+```
+
+```bash
+kubectl apply -f 04-composition/function.yaml --context kind-crossplane-lab
+kubectl get functions --context kind-crossplane-lab   # INSTALLED and HEALTHY should be True
+```
+
+- **Install once per cluster.** A `Function` is cluster-wide, and every Composition naming it in `functionRef.name` shares it. Re-apply it to upgrade (change the version), on a new cluster, or for a different function.
+- **When to install:** with the providers, before any XRs use it. A Composition can be applied before its function, because Crossplane only looks up `functionRef.name` when running the pipeline. An XR whose function is missing reports an error and recovers once it's installed.
+- Real setups often keep providers and functions together, for example in a `packages/` folder. **Configuration** packages go further: they bundle XRDs and Compositions and declare the providers and functions they need.
+
+### 6.3 The Composition
+
+[`04-composition/xbucket-composition.yaml`](04-composition/xbucket-composition.yaml):
+
+```yaml
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: xbuckets-aws
+  labels:
+    provider: aws
+spec:
+  compositeTypeRef:
+    apiVersion: lab.example.org/v1alpha1
+    kind: XBucket
+  mode: Pipeline
+  pipeline:
+    - step: patch-and-transform
+      functionRef:
+        name: crossplane-contrib-function-patch-and-transform
+      input:
+        apiVersion: pt.fn.crossplane.io/v1beta1
+        kind: Resources
+        resources:
+          - name: bucket
+            base:
+              apiVersion: s3.aws.upbound.io/v1beta2
+              kind: Bucket
+              spec:
+                providerConfigRef:
+                  name: lab-account
+                forProvider:
+                  region: us-east-1
+                  tags:
+                    project: crossplane-lab
+                    managed-by: crossplane-composition
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.region
+                toFieldPath: spec.forProvider.region
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.environment
+                toFieldPath: spec.forProvider.tags.environment
+```
+
+- **`compositeTypeRef`**: the XR type this Composition serves. It names the XR (`XBucket`), not the claim.
+- **`metadata.labels`**: lets claims select this Composition (step 7.6).
+- **`pipeline[].step`**: a name for the step, shown in errors and events.
+- **`functionRef.name`**: must match the `Function`'s `metadata.name`.
+- **`input`**: the function's own settings. Its format belongs to the function, not to Crossplane.
+- **`resources[].name`**: an identifier within the Composition, not the AWS name.
+- **`base`**: the template, which is `bucket.yaml` without `metadata.name`. Crossplane generates a name, and the provider uses it as the bucket name. `providerConfigRef` is set here, so users never deal with it. `region` is a placeholder that the patch overwrites.
+- **`patches`**: `FromCompositeFieldPath` copies a value from the XR (`fromFieldPath`) into the composed resource (`toFieldPath`).
+
+```bash
+kubectl apply -f 04-composition/xbucket-composition.yaml --context kind-crossplane-lab
+kubectl get compositions --context kind-crossplane-lab
+```
+
+**The dry run doesn't check the function's `input`.** Crossplane passes `input` to the function as-is, so mistakes in it only show up when an XR is created, as errors on the XR.
+
+#### Patching into a map
+
+`spec.forProvider.tags` is the whole tags **map**. The last part of `toFieldPath` is the **key**, and the value comes from `fromFieldPath`:
+
+| `toFieldPath` | Result |
+|---|---|
+| `spec.forProvider.tags` | Tries to replace the whole map with a string. Fails validation, and would wipe the base tags |
+| `spec.forProvider.tags.environment` | Adds the tag `environment = <value>`. The other tags stay |
+| `spec.forProvider.tags.anothervalue` | Adds the tag `anothervalue = <value>` |
+| `spec.forProvider.tags[app.kubernetes.io/name]` | Bracket notation, for keys containing `.` or `/` |
+
+To copy one value into several tags, add one patch per tag.
+
+### 6.4 Applying a Composition doesn't touch AWS
+
+Applying the Composition only stores a template. Each controller watches specific types and ignores the rest:
+
+| Controller | Watches | Does |
+|---|---|---|
+| S3 provider | S3 managed resources (`Bucket.s3.aws.upbound.io`, ...) | Calls the AWS API |
+| Crossplane core | XRDs, XRs, claims | Creates CRDs, turns claims into XRs and XRs into MRs |
+| Crossplane core | `Composition` | Reads it only when an XR needs it |
+| Function pod | Nothing | Runs only when Crossplane calls it during a pipeline |
+
+The provider never sees `Composition` or `XBucket`, and controllers never read files, only objects in the API server.
+
+#### References are between objects, not files
+
+| Reference | Points to |
+|---|---|
+| `providerConfigRef.name` | The `ProviderConfig` object with that name |
+| `secretRef` | The Secret with that namespace, name, and key |
+| `compositeTypeRef` | The XR type created by the XRD |
+| `functionRef.name` | The `Function` object with that name |
+
+Once applied, an object's source file doesn't matter, and folders are only for organizing the repo. **Nothing checks these names on apply.** A typo is accepted and only shows up later, as an error on the object using it.
+
+### 6.5 For reference: legacy `mode: Resources`
+
+Existing v1 code may use the older built-in style, which Crossplane 1.20 still supports but has deprecated and v2 removed:
+
+```yaml
+spec:
+  compositeTypeRef:
+    apiVersion: lab.example.org/v1alpha1
+    kind: XBucket
+  mode: Resources          # the default in v1 if mode is omitted
+  resources:
+    - name: bucket
+      base:
+        apiVersion: s3.aws.upbound.io/v1beta2
+        kind: Bucket
+        spec:
+          providerConfigRef:
+            name: lab-account
+          forProvider:
+            region: us-east-1
+      patches:
+        - type: FromCompositeFieldPath
+          fromFieldPath: spec.region
+          toFieldPath: spec.forProvider.region
+```
+
+`resources` sits directly under `spec`, with no function. The patch syntax is nearly the same, which makes migrating to `function-patch-and-transform` straightforward.
+
+---
+
+## Step 7: Create a claim and trace the chain
+
+A claim is how an app team requests infrastructure. Crossplane builds everything else from the XRD and Composition.
+
+### 7.1 What happens when a claim is applied
+
+1. You apply a `BucketClaim` in a namespace.
+2. **Crossplane core** creates a matching cluster-scoped `XBucket`.
+3. **Crossplane core** finds a Composition whose `compositeTypeRef` matches `XBucket`.
+4. **Crossplane core** runs the pipeline. **function-patch-and-transform** returns a `Bucket` built from the `base`, with the patches applied.
+5. **Crossplane core** creates the `Bucket` MR.
+6. **The S3 provider** sees a new `Bucket` and creates it in AWS, as in step 4.
+
+```
+BucketClaim → XBucket → (Composition + function) → Bucket MR → S3 provider → AWS
+```
+
+The provider never reads the claim. To it, the composed `Bucket` looks the same as a hand-written one.
+
+**Multiple claims** each get their own chain. Names don't collide, because Crossplane adds a suffix at each level, and claims are namespaced. One claim produces as many MRs as the Composition lists. The provider reconciles each MR independently, so one failure doesn't block the others.
+
+### 7.2 Create the claim
+
+```bash
+kubectl create namespace team-a --context kind-crossplane-lab
+```
+
+[`05-claims/team-a-bucket.yaml`](05-claims/team-a-bucket.yaml):
+
+```yaml
+apiVersion: lab.example.org/v1alpha1
+kind: BucketClaim
+metadata:
+  name: richard-team-a-assets
+  namespace: team-a
+spec:
+  environment: test
+  compositionSelector:
+    matchLabels:
+      provider: aws
+```
+
+No region (it defaults), tags, `providerConfigRef`, or bucket name are needed.
+
+### 7.3 Apply and watch each level
+
+```bash
+kubectl apply -f 05-claims/team-a-bucket.yaml --context kind-crossplane-lab
+
+kubectl get bucketclaims -n team-a --context kind-crossplane-lab        # 1. claim (namespaced)
+kubectl get xbuckets --context kind-crossplane-lab                      # 2. XR (cluster-scoped)
+kubectl get buckets.s3.aws.upbound.io --context kind-crossplane-lab     # 3. MR (cluster-scoped)
+```
+
+The claim becomes `READY` only once everything below it is ready. Shortcuts that work across types:
+
+```bash
+kubectl get claim -A --context kind-crossplane-lab
+kubectl get composite --context kind-crossplane-lab
+kubectl get managed --context kind-crossplane-lab
+```
+
+### 7.4 Why the bucket name has random suffixes
+
+```
+richard-team-a-assets               ← claim (your name, in namespace team-a)
+richard-team-a-assets-l9qqp         ← XR (claim name + suffix)
+richard-team-a-assets-l9qqp-d6266   ← Bucket MR (XR name + suffix), used as the AWS name
+```
+
+- **XR suffix:** claims are namespaced, but XRs are cluster-scoped. Claims with the same name in different namespaces would otherwise collide.
+- **MR suffix:** an XR can compose several resources, and the `base` has no name.
+- **AWS name:** the provider uses the MR name by default.
+
+To control the AWS name, a Composition can set the MR's `crossplane.io/external-name` annotation. The XR carries the claim's name in a label:
+
+```yaml
+- type: FromCompositeFieldPath
+  fromFieldPath: metadata.labels[crossplane.io/claim-name]
+  toFieldPath: metadata.annotations[crossplane.io/external-name]
+```
+
+That gives up the uniqueness guarantee, so two teams using the same claim name would get `BucketAlreadyExists`. A common compromise combines values, such as namespace and claim name (`CombineFromComposite`), or adds a fixed prefix. Changing the external name of an existing MR points Crossplane at a different AWS resource.
+
+**Other resource types:** the suffixes apply to every composed object. Whether they reach AWS depends on the type:
+
+| Group | Examples | AWS name or ID |
+|---|---|---|
+| You choose the name | S3 `Bucket`, IAM `Role`, IAM `Policy`, Lambda `Function` | From the MR name by default, so suffixes appear in AWS |
+| AWS assigns an ID | EC2 `VPC`, `Subnet`, `Instance` | AWS generates an ID, recorded in `crossplane.io/external-name` |
+
+Watch the length limits: IAM role and Lambda function names allow at most 64 characters, and S3 bucket names 63. Long claim names plus two suffixes can exceed them. The `EXTERNAL-NAME` column of `kubectl get managed` shows each AWS name.
+
+### 7.5 Follow the references
+
+```bash
+XR=$(kubectl get bucketclaim richard-team-a-assets -n team-a --context kind-crossplane-lab -o jsonpath='{.spec.resourceRef.name}')
+kubectl get xbucket "$XR" --context kind-crossplane-lab -o jsonpath='{.spec.claimRef}{"\n"}{.spec.resourceRefs}{"\n"}'
+
+kubectl get buckets.s3.aws.upbound.io --context kind-crossplane-lab \
+  -o custom-columns='NAME:.metadata.name,REGION:.spec.forProvider.region,TAGS:.spec.forProvider.tags'
+```
+
+**Changing the claim** flows down the chain. Changing `environment` updates the XR, the patch updates the MR, and the provider updates AWS.
+
+**Editing a composed MR directly** gets reverted for patched fields. The XR is the source of truth:
+
+```bash
+kubectl patch buckets.s3.aws.upbound.io <composed-bucket-name> --context kind-crossplane-lab \
+  --type merge -p '{"spec":{"forProvider":{"tags":{"environment":"hacked"}}}}'
+```
+
+The provider corrects AWS to match the MR, and Crossplane core corrects the MR to match the XR.
+
+### 7.6 Selecting a Composition by label
+
+`compositionSelector` chooses a Composition by its labels. The label lives on the **Composition** (`metadata.labels`), and the claim's selector is a search for it.
+
+| Field | Meaning |
+|---|---|
+| `compositionSelector` | The rule: "use a Composition with these labels" |
+| `compositionRef` | The result: the Composition Crossplane picked. Crossplane writes it into the claim and XR in the cluster. Your file never contains it |
+
+**The selector is used only once, when `compositionRef` is empty**, at creation. After that, Crossplane follows `compositionRef` and ignores the selector. So:
+
+- **Changing the selector on an existing claim** (e.g., `aws` to `gcp`): `kubectl apply` succeeds, because any labels are valid data, and nothing else happens. The claim keeps `compositionRef: xbuckets-aws` and stays `READY`.
+- **A new claim with a selector matching nothing:** the claim shows `SYNCED: True`, `READY: False` (waiting for its XR). The XR shows `SYNCED: False` with no Composition, and the condition `cannot select Composition: no compatible Compositions found`. No MR is created, so nothing reaches AWS. Crossplane keeps retrying, so adding a matching Composition later would let the XR recover.
+
+Check what's applied, and compare the file with the cluster:
+
+```bash
+kubectl get bucketclaim richard-team-a-assets -n team-a --context kind-crossplane-lab -o yaml | grep -A2 -E 'compositionSelector|compositionRef'
+kubectl diff -f 05-claims/team-a-bucket.yaml --context kind-crossplane-lab   # no output = matches
+```
+
+`kubectl diff` needs a `diff` program on the machine. Git Bash includes one, but PowerShell doesn't.
+
+### 7.7 Troubleshooting a claim
+
+**A claim stuck at `READY: False` usually means the problem is lower down.** Follow `resourceRef` to the XR, check its conditions, then check the MRs in its `resourceRefs`.
+
+```bash
+kubectl describe xbucket <xr-name> --context kind-crossplane-lab
+kubectl get events -A --context kind-crossplane-lab --field-selector involvedObject.kind=XBucket
+```
+
+- **Describe one named object.** `kubectl describe xbuckets` without a name showed conditions but no `Events:` section in this setup.
+- **Check Conditions first.** They're part of the object's `status` and show the current state. Events are a history, expire after about an hour, and merge repeats into one line, like `(x16 over 5m44s)`.
+- Events for cluster-scoped objects such as XRs are stored in the `default` namespace.
+
+### 7.8 Delete the claim
+
+```bash
+kubectl delete -f 05-claims/team-a-bucket.yaml --context kind-crossplane-lab
+kubectl get claim -A --context kind-crossplane-lab
+kubectl get composite --context kind-crossplane-lab
+kubectl get managed --context kind-crossplane-lab
+aws s3 ls | grep richard-team-a
+```
+
+`kubectl delete -f` reads the file to find which object to delete, then deletes it from the cluster. The file stays, so applying it again recreates everything. Deleting only the file would change nothing in the cluster.
+
+Deleting a claim deletes its XR, then its MRs, then the AWS resources. Other claims are unaffected. The XRD, Composition, function, and providers stay installed, ready for the next claim.
