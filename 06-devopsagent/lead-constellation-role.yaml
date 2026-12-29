@@ -1,0 +1,43 @@
+apiVersion: iam.aws.upbound.io/v1beta1
+kind: Role
+metadata:
+  name: crossplane-lab-lead-constellation
+spec:
+  providerConfigRef: 
+    name: lab-account
+  forProvider:
+    assumeRolePolicy: |
+      {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": {
+              "Service": "aidevops.amazonaws.com"
+            },
+            "Action": [
+              "sts:AssumeRole",
+              "sts:TagSession"
+            ],
+            "Condition": {
+              "StringEquals": {
+                "aws:SourceAccount": "921561099755",
+                "aws:SourceArn": "arn:aws:aidevops:us-east-1:921561099755:agentspace/6e921899-6979-4a3b-8926-05f195bca9be"
+              }
+            }
+          }
+          
+        ]
+      }
+---
+apiVersion: iam.aws.upbound.io/v1beta1
+kind: RolePolicyAttachment
+metadata:
+  name: crossplane-lab-lead-constellation-access
+spec:
+  providerConfigRef:
+    name: lab-account
+  forProvider:
+    policyArn: arn:aws:iam::aws:policy/service-role/AIDevOpsConstellationAccessPolicy
+    roleRef:
+      name: crossplane-lab-lead-constellation
