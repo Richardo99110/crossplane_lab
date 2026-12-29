@@ -1,0 +1,8 @@
+apiVersion: lab.example.org/v1alpha1
+kind: BucketClaim
+metadata:
+  name: validation-test
+  namespace: default
+spec:
+  region: us-east-1
+  environment: dev

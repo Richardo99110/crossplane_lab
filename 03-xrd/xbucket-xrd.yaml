@@ -1,13 +1,15 @@
-apiVersion: apiextensions.crossplane.io/v2
+apiVersion: apiextensions.crossplane.io/v1
 kind: CompositeResourceDefinition
 metadata:
   name: xbuckets.lab.example.org
 spec:
-  scope: Namespaced
   group: lab.example.org
   names:
     kind: XBucket
     plural: xbuckets
+  claimNames:
+    kind: BucketClaim
+    plural: bucketclaims
   versions:
     - name: v1alpha1
       served: true
@@ -15,9 +17,11 @@ spec:
       schema:
         openAPIV3Schema:
           type: object
-          properties:
+          properties: 
             spec:
               type: object
+              required:
+                - environment
               properties:
                 region:
                   type: string
@@ -26,3 +30,10 @@ spec:
                     - us-east-1
                     - us-east-2
                   default: us-east-1
+                environment:
+                  type: string
+                  description: Environment of the bucket, allow dev or test
+                  enum:
+                    - dev
+                    - test
+              
