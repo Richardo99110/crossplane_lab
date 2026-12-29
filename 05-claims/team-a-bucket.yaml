@@ -1,0 +1,10 @@
+apiVersion: lab.example.org/v1alpha1
+kind: BucketClaim
+metadata:
+  name: richard-team-a-assets
+  namespace: team-a
+spec:
+  environment: test
+  compositionSelector:
+    matchLabels:
+      provider: aws

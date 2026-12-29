@@ -1,0 +1,10 @@
+apiVersion: lab.example.org/v1alpha1
+kind: BucketClaim
+metadata:
+  name: richard-selector-test
+  namespace: team-a
+spec:
+  environment: dev
+  compositionSelector:
+    matchLabels:
+      provider: gcp
