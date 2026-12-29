@@ -51,7 +51,7 @@ Claim (namespaced)  →  XR (cluster-scoped)  →  MRs (cluster-scoped)  →  AW
 | 5 | Write an XRD with a claim type | Done |
 | 6 | Write a Composition (Pipeline mode, plus a look at legacy Resources mode) | Done (function-patch-and-transform v0.11.4) |
 | 7 | Create a claim and inspect its XR and MRs | Done |
-| 8 | Compose multiple resources, then clean up | Next |
+| 8 | AWS DevOps Agent: member Agent Space in a constellation with `lead-agent-space` | Done (devopsagent + IAM providers v2.11.0) |
 
 ## Repository layout
 
@@ -75,6 +75,14 @@ crossplane_lab/
     xbucket-composition.yaml    # XBucket → S3 Bucket template
   05-claims/
     team-a-bucket.yaml          # an app team's BucketClaim
+  06-devopsagent/
+    providers.yaml                       # devopsagent + IAM providers
+    lead-constellation-role.yaml         # lead side's constellation role (standalone MRs)
+    member-agentspace-xrd.yaml           # XMemberAgentSpace + MemberAgentSpace claim
+    member-agentspace-composition.yaml   # AgentSpace + constellation Role + attachment
+    member-agentspace-claim.yaml         # a member Agent Space request
+    connect.sh                           # AWS CLI: create both constellation sides
+    disconnect.sh                        # AWS CLI: remove both sides (run before deleting the claim)
 ```
 
 ---
@@ -167,8 +175,8 @@ kind delete cluster --name crossplane-lab
 
 ### 1.3 AWS credentials
 
-1. In the AWS console, create an IAM user for the lab (for example `crossplane-lab`) and attach `AmazonS3FullAccess`.
-2. Create an access key and add it as a named profile in `~/.aws/credentials`:
+1. Create or choose an IAM user for the lab. This lab uses **`test_user`**, a member of the IAM group **`admin`**, which has the `AdministratorAccess` policy. The user has no policies attached directly, so `aws iam list-attached-user-policies` returns an empty list. Check its groups with `aws iam list-groups-for-user --user-name test_user`.
+2. Create an access key and add it as a named profile, `crossplane-lab`, in `~/.aws/credentials`. The profile name and the IAM user name are independent:
 
    ```ini
    [crossplane-lab]
@@ -185,10 +193,12 @@ kind delete cluster --name crossplane-lab
 4. Confirm the CLI uses the lab user:
 
    ```bash
-   aws sts get-caller-identity --profile crossplane-lab   # Arn should end in user/crossplane-lab
+   aws sts get-caller-identity --profile crossplane-lab   # Arn should end in user/test_user
    ```
 
-Credentials never go in this repo. Step 3 copies only the `crossplane-lab` keys into a Kubernetes Secret.
+Credentials never go in this repo. Step 3 copies only the `crossplane-lab` profile's keys into a Kubernetes Secret.
+
+**Accepted risk for this personal lab:** because the keys belong to an admin user, Crossplane has full control of the AWS account. A manifest mistake can affect anything in the account, and anyone who can read the Secret gets admin access. At work, give Crossplane a separate IAM user or role with a policy scoped to what it manages, and keep admin credentials for people.
 
 ### Git Bash tips
 
@@ -683,7 +693,7 @@ kubectl describe buckets.s3.aws.upbound.io <your-bucket-name> --context kind-cro
 | `This API version is deprecated` | Using `v1beta1`. Switch to `v1beta2` |
 | `BucketAlreadyExists` | Someone else owns that name |
 | `InvalidAccessKeyId` / `SignatureDoesNotMatch` | Wrong or blank keys in the Secret |
-| `AccessDenied` | The IAM user lacks S3 permissions |
+| `AccessDenied` | The IAM user lacks the needed permissions |
 | `cannot get referenced ProviderConfig` | `providerConfigRef.name` is missing or misspelled |
 
 ---
@@ -1140,3 +1150,521 @@ aws s3 ls | grep richard-team-a
 `kubectl delete -f` reads the file to find which object to delete, then deletes it from the cluster. The file stays, so applying it again recreates everything. Deleting only the file would change nothing in the cluster.
 
 Deleting a claim deletes its XR, then its MRs, then the AWS resources. Other claims are unaffected. The XRD, Composition, function, and providers stay installed, ready for the next claim.
+
+---
+
+## Step 8: AWS DevOps Agent constellation
+
+**Goal:** create a new Agent Space in `us-east-1`, and connect it to the existing **`lead-agent-space`** as a **member** of a constellation.
+
+### 8.0 Background
+
+**AWS Ops Agent** (formerly AWS DevOps Agent) investigates incidents. An **Agent Space** is its logical boundary: its own account access, integrations, users, and investigation data. A **constellation** is a set of direct connections between Agent Spaces, so one investigation can span several teams' spaces ([AWS docs](https://docs.aws.amazon.com/devopsagent/latest/userguide/configuring-integrations-and-knowledge-agent-space-constellations-index.html)).
+
+- **Lead and member:** the lead coordinates cross-team incidents and engages its members. A member escalates to its lead. Both sides get the same access to each other's investigations, journal records, and assets. A space can have one lead and any number of members.
+- **A connection has two sides,** created by each space's owner. It stays `Pending` until both sides exist, then becomes `Active`.
+- **Each side needs its own constellation IAM role,** trusted by `aidevops.amazonaws.com` and scoped by `aws:SourceArn` to that side's Agent Space, with the AWS managed policy `AIDevOpsConstellationAccessPolicy`. Don't reuse a space's monitoring role.
+- **In the API, a connection is an association** created with `AssociateService`, using a configuration of type `agentspace`. The AWS docs say connections can be created with the console, CLI, or SDKs, but **not** with CloudFormation.
+- AWS recommends keeping production and non-production spaces in separate constellations. This lab's account is non-production.
+
+### 8.1 Design: Crossplane plus a CLI script
+
+The Crossplane AWS provider (v2.11.0) has an `Association` type, but it only supports **account** associations:
+
+```bash
+kubectl explain associations.devopsagent.aws.upbound.io.spec.forProvider.configuration --context kind-crossplane-lab
+# FIELDS: aws, sourceAws   (no agentspace option)
+```
+
+The Terraform AWS provider, which the Crossplane provider is generated from, would most likely have the same gap, so Terraform doesn't help either. The work is split:
+
+| Piece | Managed by | How |
+|---|---|---|
+| Lead constellation role + policy attachment | Crossplane | Standalone MRs, applied once |
+| Member Agent Space | Crossplane | Composed per claim |
+| Member constellation role + policy attachment | Crossplane | Composed per claim |
+| Role registrations + both connection sides | AWS CLI | `connect.sh` / `disconnect.sh` |
+
+```
+Standalone (once):     lead constellation Role + RolePolicyAttachment   ← trusts lead-agent-space ARN
+Per claim:             MemberAgentSpace → XMemberAgentSpace → AgentSpace
+                                                           → member constellation Role (trusts the new space's ARN)
+                                                           → RolePolicyAttachment
+Script (per claim):    register-service ×2  →  associate-service ×2  →  connection Active
+```
+
+The script parts aren't tracked by Crossplane: no drift correction, no automatic deletion, and invisible to `kubectl`. If the provider adds constellation support, the connections can move into the Composition.
+
+### 8.2 Discovery (read-only)
+
+```bash
+aws devops-agent list-agent-spaces --region us-east-1 --profile crossplane-lab
+aws devops-agent get-agent-space --agent-space-id <lead-id> --region us-east-1 --profile crossplane-lab
+aws devops-agent list-associations --agent-space-id <lead-id> --region us-east-1 --profile crossplane-lab
+aws devops-agent list-services --region us-east-1 --profile crossplane-lab
+```
+
+Findings for `lead-agent-space`:
+
+| Item | Value |
+|---|---|
+| ID | `6e921899-6979-4a3b-8926-05f195bca9be` |
+| ARN | `arn:aws:aidevops:us-east-1:921561099755:agentspace/6e921899-6979-4a3b-8926-05f195bca9be`. `get-agent-space` doesn't return it, so it's built from the documented pattern. The provider later reported the member's ARN in the same format |
+| KMS key | None (AWS owned key), so the constellation KMS steps don't apply |
+| Associations | Only `serviceId: aws`, the **monitoring** association, with role `service-role/DevOpsAgentRole-AgentSpace-ke8m4bpy`. That role isn't a constellation role |
+| Services | One `github` registration. No `agentspace` registrations |
+
+The AWS CLI must be recent enough for constellations (`winget upgrade Amazon.AWSCLI`). `aws devops-agent help` should list `register-service` and `associate-service`.
+
+### 8.3 Install the devopsagent and IAM providers
+
+[`06-devopsagent/providers.yaml`](06-devopsagent/providers.yaml):
+
+```yaml
+apiVersion: pkg.crossplane.io/v1
+kind: Provider
+metadata:
+  name: crossplane-contrib-provider-aws-devopsagent
+spec:
+  package: xpkg.crossplane.io/crossplane-contrib/provider-aws-devopsagent:v2.11.0
+---
+apiVersion: pkg.crossplane.io/v1
+kind: Provider
+metadata:
+  name: crossplane-contrib-provider-aws-iam
+spec:
+  package: xpkg.crossplane.io/crossplane-contrib/provider-aws-iam:v2.11.0
+```
+
+```bash
+kubectl apply -f 06-devopsagent/providers.yaml --context kind-crossplane-lab
+kubectl get providers --context kind-crossplane-lab   # four providers, one shared family provider
+```
+
+- `---` separates YAML documents within one file.
+- **Keep all family providers on the same registry and version** as `provider-family-aws`. The Upbound Marketplace package (`xpkg.upbound.io/upbound/provider-aws-devopsagent`) depends on the **Upbound** family provider, so mixing registries would install a second family provider competing for the same `ProviderConfig` types. The marketplace also lists it as Crossplane 2.0+ only. The crossplane-contrib packages work on Crossplane 1.20.
+
+Useful fields, from `kubectl explain`:
+
+| Type | Fields used |
+|---|---|
+| `AgentSpace` (`devopsagent.aws.upbound.io/v1beta1`) | `forProvider`: `name`, `description`, `region` (required). `status.atProvider`: `arn`, `agentSpaceId` |
+| `Role` (`iam.aws.upbound.io/v1beta1`) | `forProvider.assumeRolePolicy` is a **JSON string**. `status.atProvider.arn`. No `region`, because IAM is global |
+| `RolePolicyAttachment` | `forProvider`: `policyArn`, `roleRef` (by name) or `roleSelector` (`matchControllerRef`) |
+
+### 8.4 The lead's constellation role (standalone MRs)
+
+The managed policy lives under the `service-role/` path, so look it up instead of guessing:
+
+```bash
+aws iam list-policies --scope AWS --profile crossplane-lab \
+  --query "Policies[?PolicyName=='AIDevOpsConstellationAccessPolicy'].Arn" --output text
+# arn:aws:iam::aws:policy/service-role/AIDevOpsConstellationAccessPolicy
+```
+
+[`06-devopsagent/lead-constellation-role.yaml`](06-devopsagent/lead-constellation-role.yaml):
+
+```yaml
+apiVersion: iam.aws.upbound.io/v1beta1
+kind: Role
+metadata:
+  name: crossplane-lab-lead-constellation
+spec:
+  providerConfigRef:
+    name: lab-account
+  forProvider:
+    assumeRolePolicy: |
+      {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": {
+              "Service": "aidevops.amazonaws.com"
+            },
+            "Action": [
+              "sts:AssumeRole",
+              "sts:TagSession"
+            ],
+            "Condition": {
+              "StringEquals": {
+                "aws:SourceAccount": "921561099755",
+                "aws:SourceArn": "arn:aws:aidevops:us-east-1:921561099755:agentspace/6e921899-6979-4a3b-8926-05f195bca9be"
+              }
+            }
+          }
+        ]
+      }
+---
+apiVersion: iam.aws.upbound.io/v1beta1
+kind: RolePolicyAttachment
+metadata:
+  name: crossplane-lab-lead-constellation-access
+spec:
+  providerConfigRef:
+    name: lab-account
+  forProvider:
+    policyArn: arn:aws:iam::aws:policy/service-role/AIDevOpsConstellationAccessPolicy
+    roleRef:
+      name: crossplane-lab-lead-constellation
+```
+
+- **The lead's role is standalone,** not composed, because it's one-off platform setup with a known ARN.
+- **`metadata.name` becomes the IAM role name.**
+- **`assumeRolePolicy: |`** is a YAML block scalar: the indented lines below it become one literal string.
+- **The dry run doesn't validate the JSON,** which is just a string to Kubernetes. AWS rejects invalid JSON when creating the role. Common mistakes: forgetting the `{ }` around each statement inside `"Statement": [ ]`, and missing commas between key-value pairs.
+- **`roleRef`** points to the `Role` **object** by name. The provider resolves the real IAM role name.
+- **`RolePolicyAttachment` instead of `managedPolicyArns`:** it manages one attachment without taking over the role's whole policy list.
+- In IAM, an attachment has no ID of its own, so its external name is `<role-name>/<policy-arn>`.
+
+```bash
+kubectl apply -f 06-devopsagent/lead-constellation-role.yaml --dry-run=server --context kind-crossplane-lab
+kubectl apply -f 06-devopsagent/lead-constellation-role.yaml --context kind-crossplane-lab
+aws iam get-role --role-name crossplane-lab-lead-constellation --profile crossplane-lab --query 'Role.AssumeRolePolicyDocument'
+aws iam list-attached-role-policies --role-name crossplane-lab-lead-constellation --profile crossplane-lab
+```
+
+### 8.5 XRD for the member Agent Space
+
+[`06-devopsagent/member-agentspace-xrd.yaml`](06-devopsagent/member-agentspace-xrd.yaml):
+
+```yaml
+apiVersion: apiextensions.crossplane.io/v1
+kind: CompositeResourceDefinition
+metadata:
+  name: xmemberagentspaces.lab.example.org
+spec:
+  group: lab.example.org
+  names:
+    kind: XMemberAgentSpace
+    plural: xmemberagentspaces
+  claimNames:
+    kind: MemberAgentSpace
+    plural: memberagentspaces
+  versions:
+    - name: v1alpha1
+      served: true
+      referenceable: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                description:
+                  type: string
+                  maxLength: 1000
+            status:
+              type: object
+              properties:
+                agentSpaceId:
+                  type: string
+                agentSpaceArn:
+                  type: string
+                constellationRoleArn:
+                  type: string
+```
+
+- **The claim only exposes `name` and `description`.** The region, the lead, and the relationship are fixed by the platform. The lead ARN isn't needed in the Composition at all: the member role trusts the **member's own** ARN, and only the script uses the lead ARN.
+- **`minLength` / `maxLength`** match the AWS API limits, so bad names are rejected at apply time.
+- **`spec.name`** is the Agent Space's display name in AWS, separate from the claim's `metadata.name`.
+- **`status` fields** must be declared before a Composition can write them. They pass data between composed resources, and they're outputs: in v1, the claim mirrors the XR's status, so the script reads them from the claim.
+
+### 8.6 Composition: three resources, with a value passed between them
+
+[`06-devopsagent/member-agentspace-composition.yaml`](06-devopsagent/member-agentspace-composition.yaml):
+
+```yaml
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: xmemberagentspaces-aws
+spec:
+  compositeTypeRef:
+    apiVersion: lab.example.org/v1alpha1
+    kind: XMemberAgentSpace
+  mode: Pipeline
+  pipeline:
+    - step: patch-and-transform
+      functionRef:
+        name: crossplane-contrib-function-patch-and-transform
+      input:
+        apiVersion: pt.fn.crossplane.io/v1beta1
+        kind: Resources
+        resources:
+          - name: agent-space
+            base:
+              apiVersion: devopsagent.aws.upbound.io/v1beta1
+              kind: AgentSpace
+              spec:
+                providerConfigRef:
+                  name: lab-account
+                forProvider:
+                  region: us-east-1
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.name
+                toFieldPath: spec.forProvider.name
+              - type: ToCompositeFieldPath
+                fromFieldPath: status.atProvider.arn
+                toFieldPath: status.agentSpaceArn
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.description
+                toFieldPath: spec.forProvider.description
+              - type: ToCompositeFieldPath
+                fromFieldPath: status.atProvider.agentSpaceId
+                toFieldPath: status.agentSpaceId
+
+          - name: constellation-role
+            base:
+              apiVersion: iam.aws.upbound.io/v1beta1
+              kind: Role
+              spec:
+                providerConfigRef:
+                  name: lab-account
+            patches:
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: status.agentSpaceArn
+                  strategy: string
+                  string:
+                    fmt: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"aidevops.amazonaws.com"},"Action":["sts:AssumeRole","sts:TagSession"],"Condition":{"StringEquals":{"aws:SourceAccount":"921561099755","aws:SourceArn":"%s"}}}]}'
+                toFieldPath: spec.forProvider.assumeRolePolicy
+                policy:
+                  fromFieldPath: Required
+              - type: ToCompositeFieldPath
+                fromFieldPath: status.atProvider.arn
+                toFieldPath: status.constellationRoleArn
+
+          - name: constellation-access
+            base:
+              apiVersion: iam.aws.upbound.io/v1beta1
+              kind: RolePolicyAttachment
+              spec:
+                providerConfigRef:
+                  name: lab-account
+                forProvider:
+                  policyArn: arn:aws:iam::aws:policy/service-role/AIDevOpsConstellationAccessPolicy
+                  roleSelector:
+                    matchControllerRef: true
+```
+
+#### Passing the Agent Space's ARN to the role
+
+```
+AgentSpace ──ToCompositeFieldPath──▶ XR status.agentSpaceArn ──CombineFromComposite──▶ Role trust policy
+```
+
+- **`ToCompositeFieldPath`** copies **from** a composed resource **to** the XR, the reverse of `FromCompositeFieldPath`.
+- **`CombineFromComposite`** builds one string from XR fields. `fmt` is a Go format string, and each `%s` is replaced by a variable in order. The value is in **single quotes**, so YAML keeps the JSON's double quotes and braces as text.
+- **It takes several reconciles,** because AWS assigns the ARN only after creating the space:
+  1. The `AgentSpace` is created, and `status.agentSpaceArn` is still empty.
+  2. The provider creates the space and reports `status.atProvider.arn`.
+  3. A later reconcile copies the ARN to the XR, and the role gets its trust policy.
+- **`policy: fromFieldPath: Required`** matters here. With the default, `Optional`, a missing input is silently skipped, so the role would be rendered without a trust policy and AWS would reject it. With `Required`, the missing value shows up as a temporary error on the XR, which clears once the ARN exists.
+
+#### Other details
+
+- **`roleSelector.matchControllerRef: true`** selects the `Role` owned by the same XR. Its name is generated, so it can't be written in advance.
+- **No `metadata.name` in any `base`.** These MRs are cluster-scoped, so a fixed name would collide between claims. Crossplane generates unique names.
+- **The same managed policy is used on both sides.** AWS limits each call with a session policy based on the relationship, so only the trust policies differ.
+
+```bash
+kubectl apply -f 06-devopsagent/member-agentspace-xrd.yaml --context kind-crossplane-lab
+kubectl get xrd --context kind-crossplane-lab   # ESTABLISHED and OFFERED
+kubectl apply -f 06-devopsagent/member-agentspace-composition.yaml --dry-run=server --context kind-crossplane-lab
+kubectl apply -f 06-devopsagent/member-agentspace-composition.yaml --context kind-crossplane-lab
+```
+
+Apply the XRD first. Otherwise the dry run warns `CustomResourceDefinition ... not found`, because the XR type doesn't exist yet. YAML files may use CRLF line endings, because kubectl handles both. Shell scripts may not.
+
+### 8.7 The claim
+
+[`06-devopsagent/member-agentspace-claim.yaml`](06-devopsagent/member-agentspace-claim.yaml):
+
+```yaml
+apiVersion: lab.example.org/v1alpha1
+kind: MemberAgentSpace
+metadata:
+  name: member-space-a
+  namespace: team-a
+spec:
+  name: member-agent-space-a
+  description: Member Agent Space created by Crossplane, led by lead-agent-space
+```
+
+**Keep `metadata.name` short.** The IAM role name is the claim name plus two suffixes (about 12 extra characters), and IAM allows at most 64.
+
+```bash
+kubectl apply -f 06-devopsagent/member-agentspace-claim.yaml --context kind-crossplane-lab
+kubectl get memberagentspaces -n team-a --context kind-crossplane-lab
+kubectl get agentspaces.devopsagent.aws.upbound.io,roles.iam.aws.upbound.io,rolepolicyattachments.iam.aws.upbound.io --context kind-crossplane-lab
+
+kubectl get memberagentspace member-space-a -n team-a --context kind-crossplane-lab \
+  -o jsonpath='{.status.agentSpaceId}{"\n"}{.status.agentSpaceArn}{"\n"}{.status.constellationRoleArn}{"\n"}'
+```
+
+The `AgentSpace` appears first, then the `Role`, then the attachment. The claim creates the space and role, but **no constellation yet.** The two spaces exist side by side until the script connects them.
+
+Verify in AWS. `${ROLE##*/}` keeps everything after the last `/`, turning the role ARN into its name:
+
+```bash
+aws devops-agent list-agent-spaces --region us-east-1 --profile crossplane-lab
+ROLE=$(kubectl get memberagentspace member-space-a -n team-a --context kind-crossplane-lab -o jsonpath='{.status.constellationRoleArn}')
+aws iam get-role --role-name "${ROLE##*/}" --profile crossplane-lab --query 'Role.AssumeRolePolicyDocument'
+```
+
+The trust policy's `aws:SourceArn` must be the **member's** ARN.
+
+### 8.8 How a connection side is created (CLI)
+
+Each side takes two commands:
+
+1. **`register-service --service agentspace`** registers a constellation role. Its details contain only `assumableRoleArn`, the identity the space uses when calling linked spaces. It takes no Agent Space ID, because registrations are **account-level**, and it returns a `serviceId`.
+2. **`associate-service`** creates the side: `--agent-space-id` (your side), `--service-id` (your registration), and `--configuration '{"agentspace":{"targetAgentSpaceArn":...,"relationshipType":...}}'`.
+
+**`relationshipType` names the target's role, not your own.** This was inferred from the AWS troubleshooting messages: choosing "Connect as member" can fail with *"...already has a lead association"*. It was then confirmed in the console, where the member's connection showed **Role of connected space: Lead**.
+
+| Side | `--agent-space-id` | `targetAgentSpaceArn` | `relationshipType` |
+|---|---|---|---|
+| Member | member | lead | `lead` |
+| Lead | lead | member | `member` |
+
+**`associate-service` overwrites the existing association with the same `serviceId`** on that space. So:
+
+- Never use `--service-id aws`. That's the monitoring association.
+- **Give each connection side its own registration.** A second member reusing the lead's registration would replace the first member's connection.
+
+Status values seen: `pending-confirmation` with one side created, and `valid` once both exist. The console's **Constellations** tab shows `Pending` or `Active`, and the **Role of connected space** column shows the **other** space's role. Once connected, AWS fills in `targetAgentSpaceName` and `targetAgentSpaceDescription` on each side.
+
+### 8.9 Connect with `connect.sh`
+
+[`06-devopsagent/connect.sh`](06-devopsagent/connect.sh) runs **on your machine** with the AWS CLI. Crossplane isn't involved.
+
+```bash
+bash 06-devopsagent/connect.sh member-space-a team-a
+```
+
+1. Reads the member's ID, ARN, and role ARN from the claim's status. It stops if the claim isn't ready.
+2. Looks up the lead role's ARN. It stops if the role isn't applied.
+3. For each side, it skips if a connection to the target already exists. Otherwise it registers the role (`<claim>-to-lead` or `lead-to-<claim>`) and runs `associate-service`.
+4. Prints both sides' constellation associations.
+
+Safety measures:
+
+- `set -euo pipefail`, and LF line endings.
+- It refuses service ID `aws`, and selects associations only by target ARN.
+- It strips the `\r` that the Windows AWS CLI can add to text output, and treats the CLI's `None` as "not found".
+- It's safe to re-run: a second run reports `already connected; skipping` for both sides.
+
+Then refresh the **Constellations** tab on both spaces and check for `Active`.
+
+### 8.10 Teardown
+
+**Order matters.** Crossplane doesn't know about the connections. Deleting the claim first would leave the lead's side `Broken` and the registrations behind.
+
+```bash
+bash 06-devopsagent/disconnect.sh member-space-a team-a                               # 1. connections + registrations
+kubectl delete -f 06-devopsagent/member-agentspace-claim.yaml --context kind-crossplane-lab   # 2. member space, role, attachment
+kubectl delete -f 06-devopsagent/lead-constellation-role.yaml --context kind-crossplane-lab   # 3. lead role (optional)
+```
+
+[`disconnect.sh`](06-devopsagent/disconnect.sh) reads the member's IDs from the claim, so run it **before** deleting the claim. For each side, it finds the association by target ARN, disassociates it, then deregisters its service. `deregister-service` only works once a service has no associations, so the script retries for up to 25 seconds.
+
+The manual equivalents:
+
+```bash
+aws devops-agent list-associations --region us-east-1 --agent-space-id <space-id> \
+  --query "associations[?serviceId=='<service-id>'].associationId" --output text
+aws devops-agent disassociate-service --region us-east-1 --agent-space-id <space-id> --association-id <association-id>
+aws devops-agent deregister-service --region us-east-1 --service-id <service-id>
+```
+
+Final checks:
+
+```bash
+kubectl get managed --context kind-crossplane-lab                          # No resources found
+aws devops-agent list-agent-spaces --region us-east-1 --query "agentSpaces[].name"            # lead-agent-space only
+aws devops-agent list-associations --region us-east-1 --agent-space-id 6e921899-6979-4a3b-8926-05f195bca9be \
+  --query "associations[].serviceId"                                                         # ["aws"] only
+aws devops-agent list-services --region us-east-1 --query "services[].serviceType"           # ["github"] only
+```
+
+The XRDs, Compositions, function, and providers can stay installed, since they cost nothing in AWS. Remove them only after `kubectl get managed` is empty.
+
+### 8.11 Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| XR shows an error about missing `status.agentSpaceArn` | Normal for a minute after creating the claim. If it persists, check the `AgentSpace`'s `status.atProvider.arn` and conditions |
+| Role fails with a policy document error | Invalid trust policy JSON |
+| Second claim's attachment stuck | A fixed `metadata.name` in a `base` |
+| Connection stays `Pending` | The other side is missing, both sides used the same role, or an ARN is wrong |
+| `This AgentSpace already has a lead association` | The member already has a lead. A space can have only one |
+| `deregister-service` fails | The service still has an association. Disassociate first |
+| A lead-side connection disappeared after connecting another member | Two connections shared one `serviceId`, so `associate-service` overwrote the first |
+
+---
+
+## Quick reference: rebuild and teardown
+
+Run everything from the repo root in Git Bash, with `source setup.rc` first. Each step's details are in the sections above.
+
+### Rebuild
+
+**1. Cluster and platform.** Skip this if the cluster is already running.
+
+```bash
+kind create cluster --config 00-setup/kind-config.yaml
+bash 00-setup/install-crossplane.sh
+kubectl apply -f 01-provider/provider.yaml --context kind-crossplane-lab
+kubectl apply -f 06-devopsagent/providers.yaml --context kind-crossplane-lab
+kubectl apply -f 04-composition/function.yaml --context kind-crossplane-lab
+kubectl get providers,functions --context kind-crossplane-lab        # wait until all are HEALTHY
+bash 01-provider/create-secret.sh
+kubectl apply -f 01-provider/provider-config.yaml --context kind-crossplane-lab
+kubectl apply -f 06-devopsagent/member-agentspace-xrd.yaml --context kind-crossplane-lab
+kubectl get xrd --context kind-crossplane-lab                        # wait until ESTABLISHED and OFFERED
+kubectl apply -f 06-devopsagent/member-agentspace-composition.yaml --context kind-crossplane-lab
+```
+
+The providers and function install the types that later files use, so wait for `HEALTHY` before applying the ProviderConfig. In the same way, the Composition needs its XRD to be established first.
+
+**2. The constellation.**
+
+```bash
+kubectl create namespace team-a --context kind-crossplane-lab        # only on a new cluster
+kubectl apply -f 06-devopsagent/lead-constellation-role.yaml --context kind-crossplane-lab
+kubectl apply -f 06-devopsagent/member-agentspace-claim.yaml --context kind-crossplane-lab
+kubectl get memberagentspaces -n team-a --context kind-crossplane-lab -w   # wait for READY, then Ctrl+C
+bash 06-devopsagent/connect.sh member-space-a team-a
+```
+
+Then check the console's **Constellations** tab on both spaces for `Active`.
+
+### Teardown
+
+**1. The constellation.** The order matters: disconnect first, because the script reads IDs from the claim.
+
+```bash
+bash 06-devopsagent/disconnect.sh member-space-a team-a
+kubectl delete -f 06-devopsagent/member-agentspace-claim.yaml --context kind-crossplane-lab
+kubectl delete -f 06-devopsagent/lead-constellation-role.yaml --context kind-crossplane-lab
+kubectl get managed --context kind-crossplane-lab                    # wait for "No resources found"
+```
+
+**2. The cluster (optional).** Only after `kubectl get managed` is empty. Otherwise, nothing is left to clean up AWS.
+
+```bash
+kind delete cluster --name crossplane-lab
+```
+
+`lead-agent-space`, its monitoring association, and the GitHub registration are never touched by either process.
