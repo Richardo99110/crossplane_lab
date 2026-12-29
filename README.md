@@ -23,8 +23,8 @@ All commands below are for **Git Bash** on Windows.
 | 1 | Tooling, local cluster, and AWS credentials | Done |
 | 2 | Install Crossplane v2 with Helm | Done (v2.5.0) |
 | 3 | Install the AWS S3 provider, credentials Secret, and `ClusterProviderConfig` | Done (provider v2.11.0) |
-| 4 | Create a raw managed resource (S3 bucket) | Next |
-| 5 | Write an XRD (your own API) | |
+| 4 | Create a raw managed resource (S3 bucket) | Done |
+| 5 | Write an XRD (your own API) | Next |
 | 6 | Write a Composition (function pipeline) | |
 | 7 | Create an XR, plus one legacy XRD with a claim | |
 | 8 | Compose multiple resources, then clean up | |
@@ -122,6 +122,20 @@ kind delete cluster --name crossplane-lab
   - With a single node, kind lets the control-plane node run workloads too, which is enough for this lab.
 
 - **kind vs kubectl**: kind manages whether a cluster exists. kubectl manages what's inside it. They connect through `~/.kube/config`, where kind adds a context named `kind-crossplane-lab`.
+
+#### What kind runs in Docker
+
+- **Container names:** kind names each node's container `<cluster-name>-<role>`. This cluster's single node is `crossplane-lab-control-plane`, which is also the node name in `kubectl get nodes`. Extra nodes would be named like `crossplane-lab-worker` and `crossplane-lab-worker2`.
+- **The `kindest/node` image:** prebuilt and published on Docker Hub by the kind project. We didn't build it. Each kind release has a built-in default tag, which sets the cluster's Kubernetes version. Docker pulled it automatically on the first `kind create cluster`. The `apiVersion` in the config plays no part. It only tells kind how to read the file.
+- **What's inside:** containerd (a container runtime), kubelet (the node agent), and kubeadm (which set up the control plane). Pods run as containers **inside** the node container, so `docker ps` shows only the node. To see the pods' containers:
+
+  ```bash
+  docker ps
+  docker exec crossplane-lab-control-plane crictl ps
+  docker image ls kindest/node
+  ```
+
+- **Pinning the Kubernetes version (optional):** this config sets no `image:`, so kind used its default. To pin it, add `image: kindest/node:v1.xx.x@sha256:...` under the node, using a tag and digest from the [kind release notes](https://github.com/kubernetes-sigs/kind/releases). It takes effect only when the cluster is created.
 
 ### 1.3 AWS credentials
 
@@ -576,3 +590,175 @@ The list is empty until step 4 creates a bucket.
 ### 3.4 What step 3 can't prove
 
 A healthy provider and an accepted config don't prove the credentials work. The provider only uses them when a managed resource needs AWS. Step 4 is the real test.
+
+---
+
+## Step 4: Create a managed resource (S3 bucket)
+
+A **managed resource (MR)** is a Kubernetes object that represents exactly one real resource outside the cluster. You apply a `Bucket`, and the S3 provider creates a matching bucket in AWS and keeps it in sync. Every XRD and Composition later ends up producing MRs like this one.
+
+### Manifests: the file types in this lab
+
+A **manifest** is any YAML file describing Kubernetes objects. Every file applied in this lab is a manifest, and each has a different job:
+
+| Manifest | Type | What it does | Step |
+|---|---|---|---|
+| `provider.yaml` | `Provider` | Installs the AWS S3 provider | 3 |
+| `cluster-provider-config.yaml` | `ClusterProviderConfig` | Tells the provider which credentials to use | 3 |
+| `bucket.yaml` | `Bucket` (managed resource) | One real S3 bucket in AWS | 4 |
+| XRD | `CompositeResourceDefinition` | Defines your own API, e.g. `XBucket` | 5 |
+| Composition | `Composition` | A template of managed resources to create for that API | 6 |
+| XR | Your own type, e.g. `XBucket` | A request for infrastructure using your API | 7 |
+
+`bucket.yaml` is neither an XRD nor a Composition. It uses the provider's API directly. In step 6, its contents move into a Composition, with values like the region filled in from the user's request.
+
+### 4.1 Choose a bucket name
+
+S3 bucket names are **globally unique across all AWS accounts**, and must be 3 to 63 characters long, using lowercase letters, numbers, and `-`. By default, Crossplane uses `metadata.name` as the real bucket name.
+
+```bash
+echo "crossplane-lab-xy-$RANDOM"   # one way to generate a suffix
+```
+
+### 4.2 The manifest
+
+[`02-managed/bucket.yaml`](02-managed/bucket.yaml):
+
+```yaml
+apiVersion: s3.aws.m.upbound.io/v1beta1
+kind: Bucket
+metadata:
+  name: <your-unique-bucket-name>
+  namespace: default
+spec:
+  providerConfigRef:
+    kind: ClusterProviderConfig
+    name: lab-account
+  forProvider:
+    region: us-east-1
+    tags:
+      project: crossplane-lab
+      step: "4"
+      owner: <your-name>
+```
+
+- **`apiVersion` / `kind`**: the namespaced v2 Bucket type, added by the S3 provider.
+- **`metadata.namespace`**: v2 MRs are namespaced.
+- **`providerConfigRef`**: required in this lab, because there's no config named `default`.
+- **`forProvider`**: the settings the AWS resource should have. The fields map to the AWS API. To list them:
+  ```bash
+  kubectl explain buckets.s3.aws.m.upbound.io.spec.forProvider --context kind-crossplane-lab
+  ```
+- **`step: "4"`** is quoted because tag values must be strings. YAML would read a bare `4` as a number.
+
+### 4.3 Apply and watch
+
+```bash
+kubectl apply -f 02-managed/bucket.yaml --context kind-crossplane-lab
+kubectl get buckets.s3.aws.m.upbound.io -n default --context kind-crossplane-lab -w
+```
+
+Wait until both columns show `True`:
+
+| Column | Meaning |
+|---|---|
+| `SYNCED` | The provider's last attempt to match AWS to the spec succeeded |
+| `READY` | The AWS resource exists and is usable |
+| `EXTERNAL-NAME` | The resource's name in AWS |
+
+### 4.4 Confirm it in AWS
+
+```bash
+source setup.rc
+aws s3 ls | grep crossplane-lab
+aws s3api get-bucket-tagging --bucket <your-bucket-name>
+kubectl get providerconfigusages.aws.m.upbound.io -A --context kind-crossplane-lab
+```
+
+Besides your own tags, the provider adds `crossplane-kind`, `crossplane-name`, and `crossplane-providerconfig`. They show in AWS which Crossplane object owns the bucket. The usage record links the bucket to `lab-account`.
+
+### 4.5 Change it declaratively
+
+Edit a tag in `bucket.yaml`, then re-apply and check AWS:
+
+```bash
+kubectl apply -f 02-managed/bucket.yaml --context kind-crossplane-lab
+aws s3api get-bucket-tagging --bucket <your-bucket-name>
+```
+
+To preview what `apply` would change in the cluster:
+
+```bash
+kubectl diff -f 02-managed/bucket.yaml --context kind-crossplane-lab   # empty output = file and cluster match
+```
+
+### 4.6 Drift correction
+
+Change the bucket directly in AWS, bypassing Crossplane:
+
+```bash
+aws s3api put-bucket-tagging --bucket <your-bucket-name> \
+  --tagging 'TagSet=[{Key=changed-by,Value=console}]'
+```
+
+The provider puts your tags back on its own at its next scheduled check, within a few minutes. To trigger a check immediately, change the object, for example with an annotation:
+
+```bash
+kubectl annotate buckets.s3.aws.m.upbound.io <your-bucket-name> -n default \
+  lab/poke="$(date +%s)" --overwrite --context kind-crossplane-lab
+aws s3api get-bucket-tagging --bucket <your-bucket-name>
+```
+
+#### Why `kubectl apply` doesn't fix drift
+
+`kubectl apply` never talks to AWS. It only updates the object in the cluster. The **provider** updates AWS.
+
+```
+bucket.yaml  --kubectl apply-->  Bucket object in cluster  --provider reconcile-->  AWS
+```
+
+The provider reconciles in two situations:
+
+- **Event-triggered:** whenever the object changes.
+- **Scheduled:** every few minutes, whether or not anything changed.
+
+| Situation | File vs object | Does `apply` change the object? | When AWS gets fixed |
+|---|---|---|---|
+| You edited the YAML | Different | Yes, so an event fires | Immediately |
+| Someone changed AWS | Same | No (`unchanged`), so no event | At the next scheduled check |
+
+`kubectl annotate` works because it changes the object, which fires an event. The annotation's value doesn't matter.
+
+Crossplane restores the **object in the cluster**, not the file on disk, because it never reads your files. If you've edited `bucket.yaml` without applying it, drift correction restores the last applied version.
+
+This differs from Terraform, which only notices drift when you run `plan`. Crossplane corrects drift continuously, with no action from you.
+
+### 4.7 Deletion
+
+```bash
+kubectl delete -f 02-managed/bucket.yaml --context kind-crossplane-lab
+kubectl get buckets.s3.aws.m.upbound.io -n default --context kind-crossplane-lab
+aws s3 ls | grep crossplane-lab
+kubectl get providerconfigusages.aws.m.upbound.io -A --context kind-crossplane-lab
+```
+
+Deleting the MR deletes the real bucket and its usage record.
+
+- S3 refuses to delete a bucket that still contains objects. The MR stays stuck in deletion until the bucket is emptied.
+- `spec.managementPolicies` controls which actions Crossplane may take. Without `Delete` in the list, deleting the MR leaves the real resource in AWS. That's useful for important data.
+- Delete MRs **before** removing a provider or the cluster. Otherwise, nothing is left running to clean up AWS, and you'd have to delete the resources by hand.
+
+### Troubleshooting
+
+```bash
+kubectl describe buckets.s3.aws.m.upbound.io <your-bucket-name> -n default --context kind-crossplane-lab
+```
+
+Check `Conditions` and `Events` at the bottom:
+
+| Message contains | Likely cause |
+|---|---|
+| `BucketAlreadyExists` | Someone else owns that name. Choose another |
+| `InvalidAccessKeyId` / `SignatureDoesNotMatch` | Wrong or blank keys in the Secret. Re-check 3.2 |
+| `AccessDenied` | The IAM user lacks S3 permissions |
+| `cannot get referenced ProviderConfig` | `providerConfigRef` is missing or misspelled |
