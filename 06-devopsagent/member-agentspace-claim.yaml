@@ -1,0 +1,8 @@
+apiVersion: lab.example.org/v1alpha1
+kind: MemberAgentSpace
+metadata:
+  name: member-space-a
+  namespace: team-a
+spec:
+  name: member-agent-space-a
+  description: Member Agent Space created by Crossplane, led by lead-agent-space

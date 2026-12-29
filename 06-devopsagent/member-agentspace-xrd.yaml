@@ -1,0 +1,41 @@
+apiVersion: apiextensions.crossplane.io/v1
+kind: CompositeResourceDefinition
+metadata:
+  name: xmemberagentspaces.lab.example.org
+spec:
+  group: lab.example.org
+  names:
+    kind: XMemberAgentSpace
+    plural: xmemberagentspaces
+  claimNames:
+    kind: MemberAgentSpace
+    plural: memberagentspaces
+  versions:
+    - name: v1alpha1
+      served: true
+      referenceable: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                description:
+                  type: string
+                  maxLength: 1000
+            status:
+              type: object
+              properties:
+                agentSpaceId:
+                  type: string
+                agentSpaceArn:
+                  type: string
+                constellationRoleArn:
+                  type: string

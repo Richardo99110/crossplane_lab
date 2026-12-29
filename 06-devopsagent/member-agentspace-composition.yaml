@@ -1,0 +1,73 @@
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: xmemberagentspaces-aws
+spec:
+  compositeTypeRef:
+    apiVersion: lab.example.org/v1alpha1
+    kind: XMemberAgentSpace
+  mode: Pipeline
+  pipeline:
+    - step: patch-and-transform
+      functionRef:
+        name: crossplane-contrib-function-patch-and-transform
+      input:
+        apiVersion: pt.fn.crossplane.io/v1beta1
+        kind: Resources
+        resources:
+          - name: agent-space
+            base:
+              apiVersion: devopsagent.aws.upbound.io/v1beta1
+              kind: AgentSpace
+              spec:
+                providerConfigRef:
+                  name: lab-account
+                forProvider:
+                  region: us-east-1
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.name
+                toFieldPath: spec.forProvider.name
+              - type: ToCompositeFieldPath
+                fromFieldPath: status.atProvider.arn
+                toFieldPath: status.agentSpaceArn
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.description 
+                toFieldPath: spec.forProvider.description 
+              - type: ToCompositeFieldPath
+                fromFieldPath: status.atProvider.agentSpaceId 
+                toFieldPath: status.agentSpaceId
+
+          - name: constellation-role
+            base:
+              apiVersion: iam.aws.upbound.io/v1beta1
+              kind: Role
+              spec:
+                providerConfigRef:
+                  name: lab-account
+            patches:
+              - type: CombineFromComposite
+                combine:
+                  variables:
+                    - fromFieldPath: status.agentSpaceArn
+                  strategy: string
+                  string:
+                    fmt: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"aidevops.amazonaws.com"},"Action":["sts:AssumeRole","sts:TagSession"],"Condition":{"StringEquals":{"aws:SourceAccount":"921561099755","aws:SourceArn":"%s"}}}]}'
+                toFieldPath: spec.forProvider.assumeRolePolicy
+                policy:
+                  fromFieldPath: Required
+              - type: ToCompositeFieldPath 
+                fromFieldPath: status.atProvider.arn 
+                toFieldPath: status.constellationRoleArn
+
+          - name: constellation-access
+            base:
+              apiVersion: iam.aws.upbound.io/v1beta1
+              kind: RolePolicyAttachment
+              spec:
+                providerConfigRef:
+                  name: lab-account
+                forProvider:
+                  policyArn: arn:aws:iam::aws:policy/service-role/AIDevOpsConstellationAccessPolicy
+                  roleSelector:
+                    matchControllerRef: true
